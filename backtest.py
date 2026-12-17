@@ -178,6 +178,96 @@ def run_backtest_flip(candles, ema_period, fee=TAKER_FEE):
     }
 
 
+def dual_states(candles, entry_period, exit_period, allow_short):
+    """Target position after each closed candle: enter on the slow EMA cross,
+    exit on the fast EMA cross (hysteresis in between)."""
+    closes = [c["close"] for c in candles]
+    ema_entry = ema(closes, entry_period)
+    ema_exit = ema(closes, exit_period)
+    warmup = max(entry_period, exit_period)
+    n = len(candles)
+    state = [0] * n
+    cur = 0
+    for i in range(warmup, n):
+        cross_up = closes[i] > ema_entry[i] and closes[i - 1] <= ema_entry[i - 1]
+        cross_dn = closes[i] < ema_entry[i] and closes[i - 1] >= ema_entry[i - 1]
+        if cur == 1:
+            if closes[i] < ema_exit[i]:
+                cur = -1 if (allow_short and cross_dn) else 0
+        elif cur == -1:
+            if closes[i] > ema_exit[i]:
+                cur = 1 if cross_up else 0
+        else:
+            if cross_up:
+                cur = 1
+            elif allow_short and cross_dn:
+                cur = -1
+        state[i] = cur
+    return state, warmup
+
+
+def run_backtest_dual(candles, entry_period, exit_period, allow_short, fee=TAKER_FEE):
+    state, warmup = dual_states(candles, entry_period, exit_period, allow_short)
+    n = len(candles)
+
+    equity = 1.0
+    peak = 1.0
+    max_drawdown = 0.0
+    pos = 0
+    entry_price = None
+    days_in_market = 0
+    trade_returns = []
+
+    def close_trade(exit_price):
+        nonlocal pos, entry_price
+        raw = (exit_price / entry_price - 1) if pos == 1 else (entry_price / exit_price - 1)
+        trade_returns.append(raw * (1 - fee) ** 2)
+        pos = 0
+        entry_price = None
+
+    for j in range(warmup, n):
+        target = state[j - 1] if j - 1 >= warmup else 0
+        r = 1.0
+        if pos != 0:
+            days_in_market += 1
+            if target != pos:
+                r = (1 - fee) * (
+                    candles[j]["open"] / candles[j - 1]["close"]
+                    if pos == 1
+                    else candles[j - 1]["close"] / candles[j]["open"]
+                )
+                close_trade(candles[j]["open"])
+            else:
+                r = (
+                    candles[j]["close"] / candles[j - 1]["close"]
+                    if pos == 1
+                    else candles[j - 1]["close"] / candles[j]["close"]
+                )
+        if pos == 0 and target != 0:
+            r *= (
+                candles[j]["close"] / candles[j]["open"]
+                if target == 1
+                else candles[j]["open"] / candles[j]["close"]
+            ) * (1 - fee)
+            pos = target
+            entry_price = candles[j]["open"]
+        equity *= r
+        peak = max(peak, equity)
+        max_drawdown = min(max_drawdown, equity / peak - 1)
+
+    if pos != 0:
+        close_trade(candles[-1]["close"])
+        equity *= 1 - fee
+
+    return {
+        "trades": trade_returns,
+        "final_equity": equity,
+        "max_drawdown": max_drawdown,
+        "days_in_market": days_in_market,
+        "n_days": n - warmup,
+    }
+
+
 def summarize(label, result, candles, ema_period):
     n = result["n_days"]
     years = n / 365.25
@@ -209,23 +299,33 @@ def summarize(label, result, candles, ema_period):
 def main():
     inst_id = sys.argv[1] if len(sys.argv) > 1 else "BTC-USDT-SWAP"
     bar = sys.argv[2] if len(sys.argv) > 2 else "1D"
-    period = int(sys.argv[3]) if len(sys.argv) > 3 else 20
+    entry_period = int(sys.argv[3]) if len(sys.argv) > 3 else 20
+    exit_period = int(sys.argv[4]) if len(sys.argv) > 4 else entry_period
 
     client = OkxClient(None, None, None)
     candles = fetch_history(client, inst_id, bar)
     print(f"{len(candles)} bougies {bar} récupérées pour {inst_id}")
-    summarize(
-        f"{inst_id} | EMA {period} | long only | frais taker 0,05 %/side",
-        run_backtest(candles, period),
-        candles,
-        period,
-    )
-    summarize(
-        f"{inst_id} | EMA {period} | long & short (flip) | frais taker 0,05 %/side",
-        run_backtest_flip(candles, period),
-        candles,
-        period,
-    )
+    if exit_period == entry_period:
+        summarize(
+            f"{inst_id} | EMA {entry_period} | long only | frais taker 0,05 %/side",
+            run_backtest(candles, entry_period),
+            candles,
+            entry_period,
+        )
+        summarize(
+            f"{inst_id} | EMA {entry_period} | long & short (flip) | frais taker 0,05 %/side",
+            run_backtest_flip(candles, entry_period),
+            candles,
+            entry_period,
+        )
+    else:
+        for allow_short, label in ((False, "long only"), (True, "long & short")):
+            summarize(
+                f"{inst_id} | entrée EMA {entry_period} / sortie EMA {exit_period} | {label} | frais taker 0,05 %/side",
+                run_backtest_dual(candles, entry_period, exit_period, allow_short),
+                candles,
+                max(entry_period, exit_period),
+            )
 
 
 if __name__ == "__main__":
