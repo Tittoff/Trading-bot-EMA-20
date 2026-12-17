@@ -116,6 +116,68 @@ def run_backtest(candles, ema_period, fee=TAKER_FEE):
     }
 
 
+def run_backtest_flip(candles, ema_period, fee=TAKER_FEE):
+    """Long when close > EMA, short when close < EMA: flip on every cross."""
+    closes = [c["close"] for c in candles]
+    avgs = ema(closes, ema_period)
+    warmup = ema_period
+    n = len(candles)
+
+    equity = 1.0
+    peak = 1.0
+    max_drawdown = 0.0
+    pos = 0
+    entry_idx = None
+    entry_price = None
+    days_in_market = 0
+    trade_returns = []
+    n_trades = 0
+
+    def close_trade(exit_price):
+        nonlocal pos, entry_idx, entry_price, n_trades
+        raw = (exit_price / entry_price - 1) if pos == 1 else (entry_price / exit_price - 1)
+        trade_returns.append(raw * (1 - fee) ** 2)
+        n_trades += 1
+        pos = 0
+        entry_idx = None
+        entry_price = None
+
+    for j in range(warmup, n):
+        target = 1 if closes[j - 1] > avgs[j - 1] else -1
+        r = 1.0
+        if pos != 0:
+            days_in_market += 1
+            if target != pos:
+                r = (1 - fee) * (
+                    candles[j]["open"] / closes[j - 1]
+                    if pos == 1
+                    else closes[j - 1] / candles[j]["open"]
+                )
+                close_trade(candles[j]["open"])
+            else:
+                r = closes[j] / closes[j - 1] if pos == 1 else closes[j - 1] / closes[j]
+        if pos == 0:
+            r *= (closes[j] / candles[j]["open"] if target == 1 else candles[j]["open"] / closes[j]) * (1 - fee)
+            pos = target
+            entry_idx = j
+            entry_price = candles[j]["open"]
+        equity *= r
+        peak = max(peak, equity)
+        max_drawdown = min(max_drawdown, equity / peak - 1)
+
+    if pos != 0:
+        close_trade(closes[-1])
+        equity *= 1 - fee
+
+    return {
+        "trades": trade_returns,
+        "final_equity": equity,
+        "max_drawdown": max_drawdown,
+        "days_in_market": days_in_market,
+        "n_days": n - warmup,
+    }
+
+
 def summarize(label, result, candles, ema_period):
     n = result["n_days"]
     years = n / 365.25
@@ -152,7 +214,18 @@ def main():
     client = OkxClient(None, None, None)
     candles = fetch_history(client, inst_id, bar)
     print(f"{len(candles)} bougies {bar} récupérées pour {inst_id}")
-    summarize(f"{inst_id} | EMA {period} | frais taker 0,05 %/side", run_backtest(candles, period), candles, period)
+    summarize(
+        f"{inst_id} | EMA {period} | long only | frais taker 0,05 %/side",
+        run_backtest(candles, period),
+        candles,
+        period,
+    )
+    summarize(
+        f"{inst_id} | EMA {period} | long & short (flip) | frais taker 0,05 %/side",
+        run_backtest_flip(candles, period),
+        candles,
+        period,
+    )
 
 
 if __name__ == "__main__":
