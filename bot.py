@@ -37,12 +37,15 @@ def load_config():
         "passphrase": os.environ.get("OKX_PASSPHRASE", ""),
         "simulated": os.environ.get("OKX_SIMULATED", "true").lower() in ("1", "true", "yes"),
         "inst_id": os.environ.get("OKX_INST_ID", "BTC-USDT-SWAP"),
-        "bar": os.environ.get("OKX_BAR", "1D"),
+        "bar": os.environ.get("OKX_BAR", "1Dutc"),
         "ema_period": int(os.environ.get("EMA_PERIOD", "20")),
+        "size_mode": os.environ.get("SIZE_MODE", "margin_pct"),
         "size_usdt": float(os.environ.get("SIZE_USDT", "100")),
-        "leverage": int(os.environ.get("LEVERAGE", "1")),
-        "td_mode": os.environ.get("TD_MODE", "cross"),
+        "margin_pct": float(os.environ.get("MARGIN_PCT", "10")),
+        "leverage": int(os.environ.get("LEVERAGE", "5")),
+        "td_mode": os.environ.get("TD_MODE", "isolated"),
         "position_mode": os.environ.get("POSITION_MODE", "long_short"),
+        "run_mode": os.environ.get("RUN_MODE", "once"),
         "check_interval": int(os.environ.get("CHECK_INTERVAL", "300")),
     }
 
@@ -53,18 +56,31 @@ def candles_to_closes(rows):
     return [float(row[4]) for row in reversed(confirmed)]
 
 
-def compute_size(instrument, price, size_usdt):
+def compute_size(instrument, price, notional_usdt):
     ct_val = float(instrument["ctVal"])
     lot_sz = float(instrument["lotSz"])
     min_sz = float(instrument["minSz"])
-    raw = size_usdt / (ct_val * price)
+    raw = notional_usdt / (ct_val * price)
     sz = math.floor(raw / lot_sz) * lot_sz
     if sz < min_sz:
         raise ValueError(
-            f"SIZE_USDT={size_usdt} too small: {sz} contracts < minSz {min_sz} "
+            f"notional {notional_usdt} USDT too small: {sz} contracts < minSz {min_sz} "
             f"(ctVal={ct_val}, price={price})"
         )
     return round(sz, 8)
+
+
+def position_notional(config, client):
+    """Notional to deploy, in USDT.
+
+    margin_pct: a fixed fraction of the available balance is locked as isolated
+    margin, multiplied by the leverage. fixed_usdt: a constant notional.
+    """
+    if config["size_mode"] == "fixed_usdt":
+        return config["size_usdt"]
+    balance = client.get_balance("USDT")
+    margin = balance * config["margin_pct"] / 100
+    return margin * config["leverage"]
 
 
 def find_long_position(positions, inst_id, position_mode):
@@ -100,21 +116,29 @@ class Bot:
             self.instrument["lotSz"],
             self.instrument["minSz"],
         )
-        if self.config["leverage"] > 1:
+        if self.config["leverage"] != 1:
             pos_side = "long" if self.config["position_mode"] == "long_short" else None
             self.client.set_leverage(
                 self.config["inst_id"], self.config["leverage"], self.config["td_mode"], pos_side
             )
-            log.info("Leverage set to %sx", self.config["leverage"])
+        log.info(
+            "Leverage %sx in %s margin, sizing %s",
+            self.config["leverage"],
+            self.config["td_mode"],
+            self.config["size_mode"],
+        )
 
     def current_long_size(self):
         positions = self.client.get_positions(self.config["inst_id"])
         return find_long_position(positions, self.config["inst_id"], self.config["position_mode"])
 
     def open_long(self, price):
-        sz = compute_size(self.instrument, price, self.config["size_usdt"])
+        notional = position_notional(self.config, self.client)
+        sz = compute_size(self.instrument, price, notional)
         pos_side = "long" if self.config["position_mode"] == "long_short" else "net"
-        log.info("OPEN LONG %.8f contracts (~%.2f USDT) at ~%s", sz, sz * price, price)
+        log.info(
+            "OPEN LONG %.8f contracts (notional ~%.2f USDT) at ~%s", sz, notional, price
+        )
         result = self.client.place_order(
             self.config["inst_id"],
             side="buy",
@@ -175,8 +199,11 @@ class Bot:
             self.close_long(size, price)
 
     def run(self):
+        if self.config["run_mode"] == "once":
+            self.run_single()
+            return
         log.info(
-            "Starting bot: %s bar=%s EMA=%s mode=%s",
+            "Starting bot in loop mode: %s bar=%s EMA=%s mode=%s",
             self.config["inst_id"],
             self.config["bar"],
             self.config["ema_period"],
@@ -192,6 +219,23 @@ class Bot:
                 log.exception("Unexpected error in cycle")
             time.sleep(self.config["check_interval"])
 
+    def run_single(self):
+        """One decision cycle then exit: meant to be called once per day by cron,
+        shortly after the daily candle close."""
+        log.info(
+            "Single run: %s bar=%s EMA=%s mode=%s",
+            self.config["inst_id"],
+            self.config["bar"],
+            self.config["ema_period"],
+            "DEMO" if self.config["simulated"] else "LIVE",
+        )
+        try:
+            self.setup()
+            self.run_once()
+        except Exception:
+            log.exception("Single run failed")
+            sys.exit(1)
+
 
 def main():
     load_env()
@@ -200,20 +244,10 @@ def main():
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     config = load_config()
-    if not config["simulated"] and not all(
-        [config["api_key"], config["secret_key"], config["passphrase"]]
-    ):
+    if not all([config["api_key"], config["secret_key"], config["passphrase"]]):
         log.error(
-            "Live mode requires OKX_API_KEY, OKX_SECRET_KEY and OKX_PASSPHRASE "
-            "(or set OKX_SIMULATED=true for the demo environment)."
-        )
-        sys.exit(1)
-    if config["simulated"] and not all(
-        [config["api_key"], config["secret_key"], config["passphrase"]]
-    ):
-        log.error(
-            "Demo mode still needs OKX demo API keys: create them on OKX in "
-            "Demo Trading > API, then fill OKX_API_KEY, OKX_SECRET_KEY, OKX_PASSPHRASE."
+            "Missing OKX API keys. Demo mode: create them on OKX in Demo Trading > API "
+            "and fill OKX_API_KEY, OKX_SECRET_KEY, OKX_PASSPHRASE."
         )
         sys.exit(1)
     Bot(config).run()
