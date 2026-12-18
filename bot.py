@@ -41,7 +41,7 @@ def load_config():
         "ema_period": int(os.environ.get("EMA_PERIOD", "20")),
         "size_mode": os.environ.get("SIZE_MODE", "margin_pct"),
         "size_usdt": float(os.environ.get("SIZE_USDT", "100")),
-        "margin_pct": float(os.environ.get("MARGIN_PCT", "10")),
+        "margin_pct": float(os.environ.get("MARGIN_PCT", "20")),
         "leverage": int(os.environ.get("LEVERAGE", "5")),
         "td_mode": os.environ.get("TD_MODE", "isolated"),
         "position_mode": os.environ.get("POSITION_MODE", "long_short"),
