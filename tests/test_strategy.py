@@ -1,6 +1,6 @@
 import unittest
 
-from strategy import ema, signal
+from strategy import ema, signal, target_position
 
 
 class TestEma(unittest.TestCase):
@@ -56,3 +56,21 @@ class TestSignal(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTargetPosition(unittest.TestCase):
+    def test_long_when_above_ema(self):
+        self.assertEqual(target_position([100, 101], [99, 100]), "long")
+
+    def test_short_when_below_ema(self):
+        self.assertEqual(target_position([101, 99], [100, 100]), "short")
+
+    def test_flat_when_below_ema_and_short_disabled(self):
+        self.assertEqual(target_position([101, 99], [100, 100], allow_short=False), "flat")
+
+    def test_hold_when_exactly_on_ema(self):
+        self.assertEqual(target_position([100], [100]), "hold")
+
+    def test_hold_on_insufficient_data(self):
+        self.assertEqual(target_position([100], [None]), "hold")
+        self.assertEqual(target_position([], []), "hold")

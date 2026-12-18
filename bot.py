@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from okx_client import OkxClient, OkxError
-from strategy import ema, signal
+from strategy import ema, target_position
 
 log = logging.getLogger("ema-bot")
 
@@ -44,6 +44,7 @@ def load_config():
         "margin_pct": float(os.environ.get("MARGIN_PCT", "50")),
         "leverage": int(os.environ.get("LEVERAGE", "2")),
         "td_mode": os.environ.get("TD_MODE", "isolated"),
+        "allow_short": os.environ.get("ALLOW_SHORT", "true").lower() in ("1", "true", "yes"),
         "position_mode": os.environ.get("POSITION_MODE", "long_short"),
         "run_mode": os.environ.get("RUN_MODE", "once"),
         "check_interval": int(os.environ.get("CHECK_INTERVAL", "300")),
@@ -83,16 +84,24 @@ def position_notional(config, client):
     return margin * config["leverage"]
 
 
-def find_long_position(positions, inst_id, position_mode):
+def find_position(positions, inst_id, position_mode):
+    """Return (side, size): side is 'long', 'short' or 'flat'."""
     for pos in positions:
         if pos.get("instId") != inst_id:
             continue
         if position_mode == "long_short":
-            if pos.get("posSide") == "long":
-                return float(pos.get("pos") or 0.0)
+            size = float(pos.get("pos") or 0.0)
+            if pos.get("posSide") == "long" and size > 0:
+                return "long", size
+            if pos.get("posSide") == "short" and size > 0:
+                return "short", size
         else:
-            return float(pos.get("pos") or 0.0)
-    return 0.0
+            size = float(pos.get("pos") or 0.0)
+            if size > 0:
+                return "long", size
+            if size < 0:
+                return "short", -size
+    return "flat", 0.0
 
 
 class Bot:
@@ -117,20 +126,26 @@ class Bot:
             self.instrument["minSz"],
         )
         if self.config["leverage"] != 1:
-            pos_side = "long" if self.config["position_mode"] == "long_short" else None
-            self.client.set_leverage(
-                self.config["inst_id"], self.config["leverage"], self.config["td_mode"], pos_side
-            )
+            if self.config["position_mode"] == "long_short":
+                for pos_side in ("long", "short"):
+                    self.client.set_leverage(
+                        self.config["inst_id"], self.config["leverage"], self.config["td_mode"], pos_side
+                    )
+            else:
+                self.client.set_leverage(
+                    self.config["inst_id"], self.config["leverage"], self.config["td_mode"]
+                )
         log.info(
-            "Leverage %sx in %s margin, sizing %s",
+            "Leverage %sx in %s margin, sizing %s, short %s",
             self.config["leverage"],
             self.config["td_mode"],
             self.config["size_mode"],
+            "enabled" if self.config["allow_short"] else "disabled",
         )
 
-    def current_long_size(self):
+    def current_position(self):
         positions = self.client.get_positions(self.config["inst_id"])
-        return find_long_position(positions, self.config["inst_id"], self.config["position_mode"])
+        return find_position(positions, self.config["inst_id"], self.config["position_mode"])
 
     def open_long(self, price):
         notional = position_notional(self.config, self.client)
@@ -142,6 +157,22 @@ class Bot:
         result = self.client.place_order(
             self.config["inst_id"],
             side="buy",
+            sz=sz,
+            td_mode=self.config["td_mode"],
+            pos_side=pos_side,
+        )
+        log.info("Order accepted: ordId=%s", result.get("ordId"))
+
+    def open_short(self, price):
+        notional = position_notional(self.config, self.client)
+        sz = compute_size(self.instrument, price, notional)
+        pos_side = "short" if self.config["position_mode"] == "long_short" else "net"
+        log.info(
+            "OPEN SHORT %.8f contracts (notional ~%.2f USDT) at ~%s", sz, notional, price
+        )
+        result = self.client.place_order(
+            self.config["inst_id"],
+            side="sell",
             sz=sz,
             td_mode=self.config["td_mode"],
             pos_side=pos_side,
@@ -167,6 +198,25 @@ class Bot:
         )
         log.info("Order accepted: ordId=%s", result.get("ordId"))
 
+    def close_short(self, size, price):
+        lot_sz = float(self.instrument["lotSz"])
+        sz = math.floor(size / lot_sz) * lot_sz
+        if sz <= 0:
+            log.warning("Position size %s rounds to 0, skipping close", size)
+            return
+        pos_side = "short" if self.config["position_mode"] == "long_short" else "net"
+        reduce_only = self.config["position_mode"] != "long_short"
+        log.info("CLOSE SHORT %.8f contracts at ~%s", sz, price)
+        result = self.client.place_order(
+            self.config["inst_id"],
+            side="buy",
+            sz=sz,
+            td_mode=self.config["td_mode"],
+            pos_side=pos_side,
+            reduce_only=reduce_only,
+        )
+        log.info("Order accepted: ordId=%s", result.get("ordId"))
+
     def run_once(self):
         rows = self.client.get_candles(
             self.config["inst_id"], bar=self.config["bar"], limit=max(60, self.config["ema_period"] * 3)
@@ -179,24 +229,31 @@ class Bot:
         ema_values = ema(closes, self.config["ema_period"])
         price = closes[-1]
         avg = ema_values[-1]
-        in_position = self.current_long_size() > 0
-        decision = signal(closes, ema_values, in_position)
+        side, size = self.current_position()
+        target = target_position(closes, ema_values, self.config["allow_short"])
 
         log.info(
-            "%s close=%s EMA%s=%s position=%s -> %s",
+            "%s close=%s EMA%s=%s position=%s target=%s",
             self.config["inst_id"],
             price,
             self.config["ema_period"],
             round(avg, 2) if avg else avg,
-            "LONG" if in_position else "flat",
-            decision,
+            side if side == "flat" else f"{side} ({size})",
+            target,
         )
+        if target == "hold" or target == side:
+            return
 
-        if decision == "open_long":
-            self.open_long(price)
-        elif decision == "close_long":
-            size = self.current_long_size()
+        if side == "long":
             self.close_long(size, price)
+            time.sleep(2)
+        elif side == "short":
+            self.close_short(size, price)
+            time.sleep(2)
+        if target == "long":
+            self.open_long(price)
+        elif target == "short":
+            self.open_short(price)
 
     def run(self):
         if self.config["run_mode"] == "once":

@@ -39,3 +39,17 @@ def signal(closes, ema_values, in_position):
     if in_position and price < avg:
         return "close_long"
     return "hold"
+
+
+def target_position(closes, ema_values, allow_short=True):
+    """Desired position after the latest closed candle: 'long', 'short' or 'flat'.
+
+    'hold' means no action (not enough data, or price exactly on the EMA).
+    """
+    if not closes or not ema_values or ema_values[-1] is None:
+        return "hold"
+    if closes[-1] > ema_values[-1]:
+        return "long"
+    if closes[-1] < ema_values[-1]:
+        return "short" if allow_short else "flat"
+    return "hold"
