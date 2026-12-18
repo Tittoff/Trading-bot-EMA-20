@@ -101,6 +101,17 @@ class OkxClient:
             body["posSide"] = pos_side
         return self._request("POST", "/api/v5/account/set-leverage", body=body)
 
+    def get_balance(self, ccy="USDT"):
+        """Available equity for `ccy`, from the trading account."""
+        data = self._request("GET", "/api/v5/account/balance", params={"ccy": ccy})
+        if not data:
+            raise OkxError("-1", f"No balance data for {ccy}")
+        for detail in data[0].get("details", []):
+            if detail.get("ccy") == ccy:
+                value = detail.get("availEq") or detail.get("eq") or "0"
+                return float(value)
+        return 0.0
+
     def get_positions(self, inst_id=None):
         params = {"instType": "SWAP"}
         if inst_id:

@@ -2,12 +2,30 @@
 
 Bot de trading Python pour contrats perpétuels OKX (swap).
 
-## Stratégie
+## Stratégie (validée par backtest, voir `backtest.py`)
 
-- **Achat (ouverture d'un long)** quand le prix de clôture passe **au-dessus** de son EMA 20 (par défaut, bougies journalières).
+- **Achat (ouverture d'un long)** quand le prix de clôture passe **au-dessus** de son EMA 20 (bougies journalières `1Dutc`, clôture à 00:00 UTC).
 - **Vente (fermeture du long)** quand le prix repasse **en dessous** de l'EMA.
 
 Les signaux sont calculés uniquement sur des **bougies clôturées** (pas de repaint), et l'état de position est lu directement sur le compte OKX, ce qui rend le bot robuste aux redémarrages.
+
+Exécution : le signal est évalué à la clôture du jour, l'ordre passe à l'open suivant (ordre au marché).
+
+## Gestion du risque (marge isolée)
+
+- `SIZE_MODE=margin_pct` : à chaque entrée, le bot alloue `MARGIN_PCT` % du solde disponible comme **marge isolée**, multipliée par `LEVERAGE` pour former le notionnel.
+- En marge isolée, la perte maximale par trade est la marge engagée : avec `MARGIN_PCT=20` et `LEVERAGE=5` (défauts), notionnel = 100 % du solde, liquidation vers −19,5 % et perte plafonnée à ~20 % du solde.
+- `TD_MODE=isolated` protège le reste du compte ; en `cross`, la totalité du solde sert de garantie (déconseillé).
+
+## Planification : un lancement par jour
+
+Le signal ne change qu'à la clôture de la bougie journalière, donc le bot n'a pas besoin de tourner 24h/24. Le mode par défaut `RUN_MODE=once` fait un cycle de décision puis se termine — il est conçu pour un cron lancé **à 00:01 UTC** (juste après la clôture de la bougie `1Dutc`) :
+
+```cron
+1 0 * * * cd /chemin/vers/okx-ema-bot && /usr/bin/python3 bot.py >> bot.log 2>&1
+```
+
+Relancer le bot deux fois le même jour est sans danger : les décisions dépendent de la dernière bougie clôturée et de la position réelle lue sur OKX, jamais d'un état interne.
 
 ## Configuration
 
@@ -20,19 +38,23 @@ Paramètres principaux :
 | Variable | Défaut | Description |
 |---|---|---|
 | `OKX_INST_ID` | `BTC-USDT-SWAP` | Instrument perpétuel |
-| `OKX_BAR` | `1D` | Unité de temps des bougies |
+| `OKX_BAR` | `1Dutc` | Unité de temps (1Dutc = clôture 00:00 UTC) |
 | `EMA_PERIOD` | `20` | Période de l'EMA |
-| `SIZE_USDT` | `100` | Notionnel d'entrée en USDT |
-| `LEVERAGE` | `1` | Levier (1 = sans levier, recommandé) |
-| `TD_MODE` | `cross` | Marge croisée (`cross`) ou isolée (`isolated`) |
+| `SIZE_MODE` | `margin_pct` | `margin_pct` (% du solde en marge) ou `fixed_usdt` |
+| `MARGIN_PCT` | `20` | Marge isolée, % du solde disponible |
+| `SIZE_USDT` | `100` | Notionnel (si `SIZE_MODE=fixed_usdt`) |
+| `LEVERAGE` | `5` | Levier (notionnel = marge × levier) |
+| `TD_MODE` | `isolated` | Marge isolée (recommandé) ou croisée (`cross`) |
 | `POSITION_MODE` | `long_short` | `long_short` (hedge) ou `net` (one-way) |
-| `CHECK_INTERVAL` | `300` | Secondes entre deux vérifications |
+| `RUN_MODE` | `once` | `once` (pour cron) ou `loop` (24h/24) |
+| `CHECK_INTERVAL` | `300` | Secondes entre deux vérifications (mode `loop`) |
 
 ## Utilisation
 
 ```bash
 pip install -r requirements.txt
-python bot.py
+python bot.py              # un cycle de décision (mode par défaut, pour cron)
+RUN_MODE=loop python bot.py  # ou en continu
 ```
 
 ## Tests
