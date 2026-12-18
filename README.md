@@ -14,7 +14,7 @@ Exécution : le signal est évalué à la clôture du jour, l'ordre passe à l'o
 ## Gestion du risque (marge isolée)
 
 - `SIZE_MODE=margin_pct` : à chaque entrée, le bot alloue `MARGIN_PCT` % du solde disponible comme **marge isolée**, multipliée par `LEVERAGE` pour former le notionnel.
-- En marge isolée, la perte maximale par trade est la marge engagée : avec `MARGIN_PCT=20` et `LEVERAGE=5` (défauts), notionnel = 100 % du solde, liquidation vers −19,5 % et perte plafonnée à ~20 % du solde.
+- En marge isolée, la perte maximale par trade est la marge engagée : avec `MARGIN_PCT=50` et `LEVERAGE=2` (défauts), notionnel = 100 % du solde, liquidation vers −49,5 % (quasi jamais atteinte en 1D) et perte maximale limitée à ~50 % du solde.
 - `TD_MODE=isolated` protège le reste du compte ; en `cross`, la totalité du solde sert de garantie (déconseillé).
 
 ## Planification : un lancement par jour
@@ -41,9 +41,9 @@ Paramètres principaux :
 | `OKX_BAR` | `1Dutc` | Unité de temps (1Dutc = clôture 00:00 UTC) |
 | `EMA_PERIOD` | `20` | Période de l'EMA |
 | `SIZE_MODE` | `margin_pct` | `margin_pct` (% du solde en marge) ou `fixed_usdt` |
-| `MARGIN_PCT` | `20` | Marge isolée, % du solde disponible |
+| `MARGIN_PCT` | `50` | Marge isolée, % du solde disponible |
 | `SIZE_USDT` | `100` | Notionnel (si `SIZE_MODE=fixed_usdt`) |
-| `LEVERAGE` | `5` | Levier (notionnel = marge × levier) |
+| `LEVERAGE` | `2` | Levier (notionnel = marge × levier) |
 | `TD_MODE` | `isolated` | Marge isolée (recommandé) ou croisée (`cross`) |
 | `POSITION_MODE` | `long_short` | `long_short` (hedge) ou `net` (one-way) |
 | `RUN_MODE` | `once` | `once` (pour cron) ou `loop` (24h/24) |
