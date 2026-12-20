@@ -40,6 +40,8 @@ def fetch_history(client, inst_id, bar, target=3000, limit=100):
         {
             "ts": int(r[0]),
             "open": float(r[1]),
+            "high": float(r[2]),
+            "low": float(r[3]),
             "close": float(r[4]),
         }
         for r in confirmed
@@ -268,6 +270,79 @@ def run_backtest_dual(candles, entry_period, exit_period, allow_short, fee=TAKER
     }
 
 
+def run_compounded(candles, ema_period, allow_short, leverage, margin_frac,
+                   fee=TAKER_FEE, mm=0.005):
+    """Compounded equity, position sized as margin_frac x leverage of the *current*
+    equity, isolated margin with simulated liquidations (intraday low/high + gaps).
+    This mirrors the live bot sizing. Returns the same dict as run_backtest."""
+    closes = [c["close"] for c in candles]
+    avgs = ema(closes, ema_period)
+    warmup, n = ema_period, len(candles)
+    tgt = {}
+    cur = 0
+    for i in range(warmup, n):
+        if closes[i] > avgs[i]:
+            cur = 1
+        elif closes[i] < avgs[i]:
+            cur = -1 if allow_short else 0
+        tgt[i] = cur
+
+    equity, peak, max_dd = 1.0, 1.0, 0.0
+    pos, entry, liq_price, cum = 0, None, None, 1.0
+    liqs = 0
+    days_in_market = 0
+
+    def liquidate():
+        nonlocal pos, equity, liqs
+        equity *= (1 - margin_frac * (1 - mm)) / cum
+        pos = 0
+        liqs += 1
+
+    for j in range(warmup + 1, n):
+        o, h, l, c = candles[j]["open"], candles[j]["high"], candles[j]["low"], candles[j]["close"]
+        pc = candles[j - 1]["close"]
+        if pos == 1 and o <= liq_price:
+            liquidate()
+        elif pos == -1 and o >= liq_price:
+            liquidate()
+
+        t = tgt.get(j - 1, 0)
+        if pos != 0 and t != pos:
+            f = (o / pc) if pos == 1 else (pc / o)
+            equity *= f * (1 - fee)
+            cum *= f
+            pos = 0
+        if pos == 0 and t != 0:
+            equity *= 1 - fee
+            pos, entry, cum = t, o, 1.0
+            liq_price = entry * (1 - 1 / leverage + mm) if t == 1 else entry * (1 + 1 / leverage - mm)
+
+        if pos == 1 and l <= liq_price:
+            liquidate()
+        elif pos == -1 and h >= liq_price:
+            liquidate()
+
+        if pos != 0:
+            days_in_market += 1
+            if cum == 1.0:
+                f = (c / o) if pos == 1 else (o / c)
+            else:
+                f = (c / pc) if pos == 1 else (pc / c)
+            equity *= f
+            cum *= f
+        peak = max(peak, equity)
+        max_dd = min(max_dd, equity / peak - 1)
+
+    return {
+        "trades": [],
+        "final_equity": equity,
+        "max_drawdown": max_dd,
+        "days_in_market": days_in_market,
+        "n_days": n - warmup,
+        "liquidations": liqs,
+    }
+
+
 def summarize(label, result, candles, ema_period):
     n = result["n_days"]
     years = n / 365.25
@@ -294,17 +369,36 @@ def summarize(label, result, candles, ema_period):
         print(f"Taux de réussite    : {win_rate:.0f} %  | gain moyen {avg_win:+.1f} % | perte moyenne {avg_loss:+.1f} %")
         print(f"Meilleur/pire trade : {best:+.1f} % / {worst:+.1f} %")
     print(f"Drawdown max        : {result['max_drawdown'] * 100:.1f} %")
+    if result.get("liquidations"):
+        print(f"Liquidations        : {result['liquidations']} (perte = marge isolée engagée)")
 
 
 def main():
-    inst_id = sys.argv[1] if len(sys.argv) > 1 else "BTC-USDT-SWAP"
-    bar = sys.argv[2] if len(sys.argv) > 2 else "1D"
-    entry_period = int(sys.argv[3]) if len(sys.argv) > 3 else 20
-    exit_period = int(sys.argv[4]) if len(sys.argv) > 4 else entry_period
+    args = [a for a in sys.argv[1:] if not a.startswith("--compound")]
+    compound = None
+    for a in sys.argv[1:]:
+        if a.startswith("--compound="):
+            lev, margin = a.split("=", 1)[1].split(",")
+            compound = (float(lev), float(margin))
+    inst_id = args[0] if args else "BTC-USDT-SWAP"
+    bar = args[1] if len(args) > 1 else "1D"
+    entry_period = int(args[2]) if len(args) > 2 else 20
+    exit_period = int(args[3]) if len(args) > 3 else entry_period
 
     client = OkxClient(None, None, None)
     candles = fetch_history(client, inst_id, bar)
     print(f"{len(candles)} bougies {bar} récupérées pour {inst_id}")
+    if compound:
+        lev, margin_frac = compound
+        for allow_short, label in ((False, "long only"), (True, "long & short")):
+            summarize(
+                f"{inst_id} | EMA {entry_period} | {label} | COMPOSE "
+                f"levier {lev:g}x, marge {margin_frac * 100:g} % | frais taker 0,05 %/side",
+                run_compounded(candles, entry_period, allow_short, lev, margin_frac),
+                candles,
+                entry_period,
+            )
+        return
     if exit_period == entry_period:
         summarize(
             f"{inst_id} | EMA {entry_period} | long only | frais taker 0,05 %/side",

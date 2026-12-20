@@ -60,6 +60,15 @@ python bot.py              # un cycle de décision (mode par défaut, pour cron)
 RUN_MODE=loop python bot.py  # ou en continu
 ```
 
+## Backtest
+
+```bash
+python backtest.py BTC-USDT-SWAP 1Dutc 20                  # simple/dual EMA, equity additive
+python backtest.py BTC-USDT-SWAP 1Dutc 20 --compound=2,0.5 # compose, levier 2x, marge 50 %, liquidations simulees
+```
+
+Le mode `--compound` replique le sizing du bot (notionnel = marge x levier sur l'equity courante, marge isolee, liquidations detectees sur les lows/highs et les gaps).
+
 ## Tests
 
 ```bash
