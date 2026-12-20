@@ -4,8 +4,11 @@ Bot de trading Python pour contrats perpétuels OKX (swap).
 
 ## Stratégie (validée par backtest, voir `backtest.py`)
 
-- **Achat (ouverture d'un long)** quand le prix de clôture passe **au-dessus** de son EMA 20 (bougies journalières `1Dutc`, clôture à 00:00 UTC).
-- **Vente (fermeture du long)** quand le prix repasse **en dessous** de l'EMA.
+- **Long** quand le prix de clôture passe **au-dessus** de son EMA 20 (bougies journalières `1Dutc`, clôture à 00:00 UTC).
+- **Short** quand le prix repasse **en dessous** de l'EMA (retournement complet de position à chaque croisement, `ALLOW_SHORT=true`).
+- **Intérêts composés** : le notionnel est recalculé à chaque entrée sur le solde courant (marge isolée de 50 % × levier 2 = 100 % de l'equity du moment).
+
+Référence backtest BTC (composé, frais taker 0,05 %/side, 2019→2026) : long & short ×11,9 (drawdown −59 %) contre ×9,0 en long only (−46 %). Le short aide en bear market, mais double l'exposition : drawdown plus profond.
 
 Les signaux sont calculés uniquement sur des **bougies clôturées** (pas de repaint), et l'état de position est lu directement sur le compte OKX, ce qui rend le bot robuste aux redémarrages.
 
